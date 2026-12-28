@@ -420,6 +420,94 @@ fn list(cx: &Context, v: &Value, search: bool, request: &[u8]) -> R<Value> {
         json!({"items":items,"page":{"hasMore":more,"nextCursor":if more{Some((p+1).to_string())}else{None}}}),
     )
 }
+// source_detail_chapter_context_v1: get_manga may hand the follow-up
+// get_chapters call the comic2 group order and the default group's first page
+// within the same detail transaction. Rows are compact arrays to keep the
+// request small; anything unexpected makes the context unusable and the normal
+// request path runs instead.
+struct ChapterContext {
+    groups: Vec<(String, String)>,
+    first: ApiData,
+}
+fn parse_chapter_context(v: &Value, slug: &str) -> Option<ChapterContext> {
+    let c = v["args"].get("chapterContext")?;
+    if c.get("v").and_then(Value::as_u64) != Some(1)
+        || c.get("slug").and_then(Value::as_str) != Some(slug)
+    {
+        return None;
+    }
+    let total = c.get("t")?.as_u64()?;
+    let raw_groups = c.get("g")?.as_array()?;
+    if raw_groups.is_empty() {
+        return None;
+    }
+    let mut groups = Vec::new();
+    for g in raw_groups {
+        let row = g.as_array()?;
+        if row.len() != 2 {
+            return None;
+        }
+        let path = row[0].as_str()?;
+        let name = row[1].as_str()?;
+        path_id(&encoded(path)).ok()?;
+        if path != "default" {
+            groups.push((path.to_string(), name.to_string()));
+        }
+    }
+    let raw_list = c.get("l")?.as_array()?;
+    if raw_list.is_empty() || raw_list.len() as u64 > total {
+        return None;
+    }
+    let mut list = Vec::with_capacity(raw_list.len());
+    for row in raw_list {
+        let item = row.as_array()?;
+        if item.len() != 3 {
+            return None;
+        }
+        let uuid = item[0].as_str()?;
+        let name = item[1].as_str()?;
+        let created = item[2].as_str()?;
+        path_id(&encoded(uuid)).ok()?;
+        list.push(json!({"uuid":uuid,"name":name,"datetime_created":created}));
+    }
+    Some(ChapterContext {
+        groups,
+        first: ApiData {
+            json: json!({"list":list,"total":total,"offset":0}),
+            groups: None,
+        },
+    })
+}
+fn build_chapter_context(slug: &str, data: &ApiData, ch: &ApiData) -> Option<Value> {
+    if ch["offset"].as_u64().unwrap_or(0) != 0 {
+        return None;
+    }
+    let total = ch["total"].as_u64()?;
+    let list = ch["list"].as_array()?;
+    if list.is_empty() || list.len() as u64 > total {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(list.len());
+    for c in list {
+        let uuid = c["uuid"].as_str()?;
+        let name = c["name"].as_str()?;
+        let created = c["datetime_created"].as_str()?;
+        path_id(&encoded(uuid)).ok()?;
+        rows.push(json!([uuid, name, created]));
+    }
+    let groups = data.groups.as_ref()?;
+    let mut g = Vec::with_capacity(groups.len());
+    for item in groups {
+        let path = item["path_word"].as_str()?;
+        let name = item["name"].as_str()?;
+        path_id(&encoded(path)).ok()?;
+        g.push(json!([path, name]));
+    }
+    if g.is_empty() {
+        return None;
+    }
+    Some(json!({"v":1,"slug":slug,"g":g,"t":total,"l":rows}))
+}
 fn chapters(cx: &Context, v: &Value) -> R<Value> {
     let slug = manga_id(v)?;
     let chapter_pairs = |offset: u32| {
@@ -429,36 +517,45 @@ fn chapters(cx: &Context, v: &Value) -> R<Value> {
             ("_update", "true".to_string()),
         ]
     };
-    let comic_path = format!("comic2/{}", slug);
-    let default_path = format!("comic/{}/group/default/chapters", slug);
-    // The default group's first page does not depend on comic2, so both
-    // requests can travel together when the host supports batched HTTP.
-    let (result, default_first) = if cx.batch {
-        let default_pairs = chapter_pairs(0);
-        let mut pages = cx.api_batch(&[
-            (comic_path.as_str(), &[] as &[(&str, String)]),
-            (default_path.as_str(), default_pairs.as_slice()),
-        ])?;
-        let first = pages.pop().ok_or_else(|| E::from("parse_error"))?;
-        let comic = pages.pop().ok_or_else(|| E::from("parse_error"))?;
-        (comic, Some(first))
-    } else {
-        (cx.api(&comic_path, &[])?, None)
-    };
-    let root = field(&result["comic"], "path_word")?;
-    if encoded(root) != slug {
-        return Err("parse_error".into());
-    }
-    let groups = result
-        .groups
-        .as_ref()
-        .ok_or_else(|| E::from("parse_error"))?;
     let mut order = alloc::vec![("default".to_string(), String::new())];
-    for g in groups {
-        let path = field(g, "path_word")?;
-        if path != "default" {
-            order.push((path.to_string(), field(g, "name")?.to_string()))
+    let default_first;
+    if let Some(context) = parse_chapter_context(v, &slug) {
+        // The detail page already fetched comic2 and the default group's first
+        // page together, so only missing groups or pages need new requests.
+        order.extend(context.groups);
+        default_first = Some(context.first);
+    } else {
+        let comic_path = format!("comic2/{}", slug);
+        let default_path = format!("comic/{}/group/default/chapters", slug);
+        // The default group's first page does not depend on comic2, so both
+        // requests can travel together when the host supports batched HTTP.
+        let (result, first) = if cx.batch {
+            let default_pairs = chapter_pairs(0);
+            let mut pages = cx.api_batch(&[
+                (comic_path.as_str(), &[] as &[(&str, String)]),
+                (default_path.as_str(), default_pairs.as_slice()),
+            ])?;
+            let first = pages.pop().ok_or_else(|| E::from("parse_error"))?;
+            let comic = pages.pop().ok_or_else(|| E::from("parse_error"))?;
+            (comic, Some(first))
+        } else {
+            (cx.api(&comic_path, &[])?, None)
+        };
+        let root = field(&result["comic"], "path_word")?;
+        if encoded(root) != slug {
+            return Err("parse_error".into());
         }
+        let groups = result
+            .groups
+            .as_ref()
+            .ok_or_else(|| E::from("parse_error"))?;
+        for g in groups {
+            let path = field(g, "path_word")?;
+            if path != "default" {
+                order.push((path.to_string(), field(g, "name")?.to_string()))
+            }
+        }
+        default_first = first;
     }
     // Prefetch the first page of the remaining groups in batches of up to five
     // so multi-group works do not pay one round trip per group.
@@ -565,10 +662,9 @@ fn pages(cx: &Context, v: &Value) -> R<Value> {
         ordered.push((n, i, content))
     }
     ordered.sort_by_key(|(n, _, _)| *n);
-    let width = setting(&v["settings"], "image_width", "1500")?;
-    if !["1500", "1200", "800"].contains(&width) {
-        return Err("invalid_request".into());
-    }
+    // The provider serves c1500x.webp. Pin every page to that width: the
+    // c1200x variant returns 404 for a large share of chapters and no other
+    // width is offered, so the earlier quality setting was removed.
     let re = Regex::new(r"(?i)\d+(x\.(?:jpe?g|png|webp)(?:\?|$))")
         .map_err(|_| E::from("internal_error"))?;
     let mut out = Vec::new();
@@ -578,7 +674,7 @@ fn pages(cx: &Context, v: &Value) -> R<Value> {
             return Err("parse_error".into());
         }
         let url = re
-            .replace_all(raw, |c: &regex::Captures| format!("{}{}", width, &c[1]))
+            .replace_all(raw, |c: &regex::Captures| format!("1500{}", &c[1]))
             .into_owned();
         let parsed = Url::parse(&url).map_err(|_| E::from("parse_error"))?;
         if !matches!(parsed.scheme(), "http" | "https")
@@ -685,12 +781,6 @@ fn settings(cx: &Context) -> R<Value> {
             &json!([{"value":"traditional","label":"繁体"},{"value":"simplified","label":"简体"}]),
             "traditional"
         ),
-        choice(
-            "image_width",
-            "阅读画质",
-            &json!([{"value":"1500","label":"高清（1500 宽）"},{"value":"1200","label":"均衡（1200 宽）"},{"value":"800","label":"省流（800 宽）"}]),
-            "1500"
-        ),
         json!({"id":"user_agent","name":"User-Agent","kind":"text","default":DEFAULT_UA,
             "validation":{"kind":"non_blank","message":"User-Agent 不能为空。"}}),
         choice("latest_ranking", "最新模式", &o["LATEST_MODE_OPTIONS"], ""),
@@ -743,11 +833,51 @@ pub fn dispatch(op: &str, r: &[u8], v: &Value) -> R<Value> {
         "get_manga_list" => list(&cx, v, false, r),
         "get_manga" => {
             let slug = manga_id(v)?;
-            let data = cx.api(&format!("comic2/{}", slug), &[])?;
+            let comic_path = format!("comic2/{}", slug);
+            let mut chapter_context = None;
+            // source_detail_chapter_context_v1: the host forwards the returned
+            // context to the get_chapters call of the same detail transaction.
+            // Fetching comic2 and the default group's first page in one batched
+            // call lets that get_chapters resolve without another round trip.
+            let data = if cx.batch
+                && protocol::feature(r, b"source_detail_chapter_context_v1")
+            {
+                let default_path = format!("comic/{}/group/default/chapters", slug);
+                let pairs = alloc::vec![
+                    ("limit", "500".to_string()),
+                    ("offset", "0".to_string()),
+                    ("_update", "true".to_string()),
+                ];
+                match cx.api_batch_tolerant(&[
+                    (comic_path.as_str(), &[] as &[(&str, String)]),
+                    (default_path.as_str(), pairs.as_slice()),
+                ]) {
+                    Ok(mut pages) => {
+                        let chapters = pages.pop().flatten();
+                        let comic = pages.pop().flatten();
+                        let data = match comic {
+                            Some(data) => data,
+                            None => cx.api(&comic_path, &[])?,
+                        };
+                        if let Some(ch) = chapters {
+                            chapter_context = build_chapter_context(&slug, &data, &ch);
+                        }
+                        data
+                    }
+                    Err(e) if e.code == "forbidden" => return Err(e),
+                    Err(_) => cx.api(&comic_path, &[])?,
+                }
+            } else {
+                cx.api(&comic_path, &[])?
+            };
             if encoded(field(&data["comic"], "path_word")?) != slug {
                 return Err("parse_error".into());
             }
-            Ok(json!({"manga":comic(&cx,&data["comic"])?}))
+            let mut out = json!({"manga":comic(&cx,&data["comic"])?});
+            if let Some(context) = chapter_context {
+                out["chapterContext"] = context;
+            }
+            Ok(out)
         }
         "get_chapters" => chapters(&cx, v),
         "get_pages" => pages(&cx, v),

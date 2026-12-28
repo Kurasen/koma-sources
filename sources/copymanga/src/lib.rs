@@ -336,6 +336,55 @@ impl Context {
         }
         Ok(out)
     }
+    // Prefetch variant of api_batch: a failed child becomes None so callers
+    // can keep the other responses and fall back to a normal request on demand.
+    fn api_batch_tolerant(&self, reqs: &[(&str, &[(&str, String)])]) -> R<Vec<Option<ApiData>>> {
+        if !self.batch {
+            return Err("unsupported".into());
+        }
+        if reqs.is_empty() || reqs.len() > 5 {
+            return Err("invalid_request".into());
+        }
+        if host::check_cancel() {
+            return Err("cancelled".into());
+        }
+        let requests: Vec<Value> = reqs
+            .iter()
+            .map(|(path, pairs)| self.api_request(path, pairs))
+            .collect();
+        let b = serde_json::to_vec(&json!({"version":1,"requests":requests}))
+            .map_err(|_| E::from("request_too_large"))?;
+        let n = host::http_request(&b, http_out()).map_err(|_| E::from("network_error"))?;
+        let envelope: Value =
+            serde_json::from_slice(&http_out()[..n]).map_err(|_| E::from("network_error"))?;
+        if envelope["ok"] != true {
+            return Err("network_error".into());
+        }
+        let responses = envelope["responses"]
+            .as_array()
+            .ok_or_else(|| E::from("network_error"))?;
+        if responses.len() != reqs.len() {
+            return Err("network_error".into());
+        }
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in responses {
+            if r["ok"] != true {
+                out.push(None);
+                continue;
+            }
+            let status = r["status"].as_u64().unwrap_or(0) as u16;
+            if status == 210 {
+                out.push(None);
+                continue;
+            }
+            out.push(
+                r["bodyText"]
+                    .as_str()
+                    .and_then(|body| parse_api_body(status, body.as_bytes()).ok()),
+            );
+        }
+        Ok(out)
+    }
 }
 fn parse_api_body(status: u16, b: &[u8]) -> R<ApiData> {
     let payload: Value = serde_json::from_slice(b).map_err(|_| E::from("parse_error"))?;

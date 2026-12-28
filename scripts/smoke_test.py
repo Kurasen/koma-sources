@@ -26,15 +26,18 @@ FEATURES = [
     "source_manga_list_info_v1",
     "source_comments_v1",
     "source_http_batch_v1",
+    "source_detail_chapter_context_v1",
 ]
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 
 
-def call(wasm: Path, op: str, args: dict, settings: dict | None = None) -> dict:
+def call(wasm: Path, op: str, args: dict, settings: dict | None = None,
+         features: list[str] | None = None) -> dict:
     request = {
         "type": "request", "version": 1, "sourceId": SOURCE_ID, "operation": op,
-        "args": args, "settings": settings or {}, "hostFeatures": FEATURES,
+        "args": args, "settings": settings or {},
+        "hostFeatures": FEATURES if features is None else features,
     }
     proc = subprocess.run([str(RUNNER), "run", "--op", op, "--request", json.dumps(request, ensure_ascii=False),
                            str(wasm)], capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -70,8 +73,8 @@ def main() -> int:
 
     settings = call(wasm, "get_settings", {})["settings"]
     check("get_settings", any(s["id"] == "domain" for s in settings), f"{len(settings)} settings")
-    check("image_width setting", any(s["id"] == "image_width" and s["default"] == "1500" for s in settings),
-          "阅读画质 1500/1200/800")
+    check("no image_width setting", all(s["id"] != "image_width" for s in settings),
+          "画质选项已移除（1200 档原站 CDN 大量 404）")
 
     filters = call(wasm, "get_filters", {})
     check("get_filters", isinstance(filters.get("filters"), list), json.dumps(filters, ensure_ascii=False)[:120])
@@ -86,21 +89,39 @@ def main() -> int:
           f"first: {search2['items'][0]['title']}")
 
     slug = items[0]["id"].split(":", 1)[1]
-    manga = call(wasm, "get_manga", {"mangaId": items[0]["id"]})["manga"]
-    check("get_manga", manga["id"] == items[0]["id"] and bool(manga["title"]),
+    manga_id = items[0]["id"]
+    detail = call(wasm, "get_manga", {"mangaId": manga_id})
+    manga = detail["manga"]
+    check("get_manga", manga["id"] == manga_id and bool(manga["title"]),
           f"{manga['title']} / status={manga.get('status')} / tags={manga.get('tags')}")
+    chapter_context = detail.get("chapterContext")
+    check("get_manga chapterContext", isinstance(chapter_context, dict) and chapter_context.get("v") == 1
+          and chapter_context.get("slug") == slug and len(chapter_context.get("l", [])) > 0,
+          f"{len(chapter_context.get('l', [])) if isinstance(chapter_context, dict) else 0} rows, "
+          f"groups={chapter_context.get('g') if isinstance(chapter_context, dict) else None}")
+    legacy_detail = call(wasm, "get_manga", {"mangaId": manga_id},
+                         features=[f for f in FEATURES if f != "source_detail_chapter_context_v1"])
+    check("get_manga without context feature", "chapterContext" not in legacy_detail,
+          "旧宿主不返回 chapterContext")
 
-    chapters = call(wasm, "get_chapters", {"mangaId": items[0]["id"], "page": {"cursor": None, "limit": 100}})
+    chapters_args = {"mangaId": manga_id, "page": {"cursor": None, "limit": 100}}
+    chapters = call(wasm, "get_chapters", chapters_args)
     chapter_list = chapters.get("chapters") or chapters.get("items") or []
     check("get_chapters", len(chapter_list) > 0, f"{len(chapter_list)} chapters, first: {chapter_list[0].get('title')}")
+    cached = call(wasm, "get_chapters", {**chapters_args, "chapterContext": chapter_context})
+    check("get_chapters with chapterContext", cached == chapters,
+          f"{len(cached.get('chapters', []))} chapters, identical to uncached result")
+    fallback = call(wasm, "get_chapters", {**chapters_args, "chapterContext": {"v": 1, "slug": "other"}})
+    check("get_chapters invalid context falls back", fallback == chapters, "忽略不匹配的 chapterContext")
     chapter_id = chapter_list[0]["id"]
 
-    pages = call(wasm, "get_pages", {"mangaId": items[0]["id"], "chapterId": chapter_id})["pages"]
+    pages = call(wasm, "get_pages", {"mangaId": manga_id, "chapterId": chapter_id})["pages"]
     check("get_pages", len(pages) > 0, f"{len(pages)} pages, first url: {pages[0]['image']['url'][:100]}")
-    pages_low = call(wasm, "get_pages", {"mangaId": items[0]["id"], "chapterId": chapter_id},
-                     {"image_width": "800"})["pages"]
-    check("get_pages 省流 800", "c800x." in pages_low[0]["image"]["url"] or "800x." in pages_low[0]["image"]["url"],
-          pages_low[0]["image"]["url"][-40:])
+    pages_stale = call(wasm, "get_pages", {"mangaId": manga_id, "chapterId": chapter_id},
+                       {"image_width": "1200"})["pages"]
+    check("get_pages pins 1500", all(("1500x." in p["image"]["url"] or "c1500x." in p["image"]["url"])
+                                     for p in pages_stale),
+          "旧 image_width=1200 设置被忽略，统一返回 1500 宽")
 
     image = call(wasm, "get_image_request", {"pageId": pages[0]["id"], "mangaId": items[0]["id"],
                                              "chapterId": chapter_id, "url": pages[0]["image"]["url"]})
