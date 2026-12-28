@@ -422,7 +422,29 @@ fn list(cx: &Context, v: &Value, search: bool, request: &[u8]) -> R<Value> {
 }
 fn chapters(cx: &Context, v: &Value) -> R<Value> {
     let slug = manga_id(v)?;
-    let result = cx.api(&format!("comic2/{}", slug), &[])?;
+    let chapter_pairs = |offset: u32| {
+        alloc::vec![
+            ("limit", "500".to_string()),
+            ("offset", offset.to_string()),
+            ("_update", "true".to_string()),
+        ]
+    };
+    let comic_path = format!("comic2/{}", slug);
+    let default_path = format!("comic/{}/group/default/chapters", slug);
+    // The default group's first page does not depend on comic2, so both
+    // requests can travel together when the host supports batched HTTP.
+    let (result, default_first) = if cx.batch {
+        let default_pairs = chapter_pairs(0);
+        let mut pages = cx.api_batch(&[
+            (comic_path.as_str(), &[] as &[(&str, String)]),
+            (default_path.as_str(), default_pairs.as_slice()),
+        ])?;
+        let first = pages.pop().ok_or_else(|| E::from("parse_error"))?;
+        let comic = pages.pop().ok_or_else(|| E::from("parse_error"))?;
+        (comic, Some(first))
+    } else {
+        (cx.api(&comic_path, &[])?, None)
+    };
     let root = field(&result["comic"], "path_word")?;
     if encoded(root) != slug {
         return Err("parse_error".into());
@@ -438,22 +460,55 @@ fn chapters(cx: &Context, v: &Value) -> R<Value> {
             order.push((path.to_string(), field(g, "name")?.to_string()))
         }
     }
+    // Prefetch the first page of the remaining groups in batches of up to five
+    // so multi-group works do not pay one round trip per group.
+    let mut prefetched: Vec<Option<ApiData>> = (0..order.len()).map(|_| None).collect();
+    prefetched[0] = default_first;
+    if cx.batch && order.len() > 1 {
+        let mut start = 1;
+        while start < order.len() {
+            let end = core::cmp::min(start + 5, order.len());
+            let mut paths: Vec<(String, Vec<(&str, String)>)> = Vec::new();
+            let mut slots: Vec<usize> = Vec::new();
+            for (idx, (group, _)) in order.iter().enumerate().take(end).skip(start) {
+                if group.trim().is_empty() {
+                    continue;
+                }
+                paths.push((
+                    format!("comic/{}/group/{}/chapters", slug, encoded(group)),
+                    chapter_pairs(0),
+                ));
+                slots.push(idx);
+            }
+            if !paths.is_empty() {
+                let refs: Vec<(&str, &[(&str, String)])> = paths
+                    .iter()
+                    .map(|(path, pairs)| (path.as_str(), pairs.as_slice()))
+                    .collect();
+                let pages = cx.api_batch(&refs)?;
+                for (slot, page) in slots.into_iter().zip(pages) {
+                    prefetched[slot] = Some(page);
+                }
+            }
+            start = end;
+        }
+    }
     let mut out = Vec::new();
-    for (group, name) in order {
+    for (idx, (group, name)) in order.into_iter().enumerate() {
         if group.trim().is_empty() {
             continue;
         }
-        let mut offset = 0;
+        let mut offset = 0u32;
         let mut entries = Vec::new();
+        let mut next_page = prefetched[idx].take();
         loop {
-            let r = cx.api(
-                &format!("comic/{}/group/{}/chapters", slug, encoded(&group)),
-                &[
-                    ("limit", "500".to_string()),
-                    ("offset", offset.to_string()),
-                    ("_update", "true".to_string()),
-                ],
-            )?;
+            let r = match next_page.take() {
+                Some(r) => r,
+                None => cx.api(
+                    &format!("comic/{}/group/{}/chapters", slug, encoded(&group)),
+                    &chapter_pairs(offset),
+                )?,
+            };
             let list = array(&r, "list")?;
             if list.is_empty() {
                 break;
@@ -473,7 +528,7 @@ fn chapters(cx: &Context, v: &Value) -> R<Value> {
                 }
                 entries.push(row)
             }
-            offset += list.len();
+            offset += list.len() as u32;
             let total = r["total"].as_u64().ok_or_else(|| E::from("parse_error"))?;
             if list.len() < 500 || offset as u64 >= total {
                 break;
@@ -510,6 +565,10 @@ fn pages(cx: &Context, v: &Value) -> R<Value> {
         ordered.push((n, i, content))
     }
     ordered.sort_by_key(|(n, _, _)| *n);
+    let width = setting(&v["settings"], "image_width", "1500")?;
+    if !["1500", "1200", "800"].contains(&width) {
+        return Err("invalid_request".into());
+    }
     let re = Regex::new(r"(?i)\d+(x\.(?:jpe?g|png|webp)(?:\?|$))")
         .map_err(|_| E::from("internal_error"))?;
     let mut out = Vec::new();
@@ -519,7 +578,7 @@ fn pages(cx: &Context, v: &Value) -> R<Value> {
             return Err("parse_error".into());
         }
         let url = re
-            .replace_all(raw, |c: &regex::Captures| format!("1500{}", &c[1]))
+            .replace_all(raw, |c: &regex::Captures| format!("{}{}", width, &c[1]))
             .into_owned();
         let parsed = Url::parse(&url).map_err(|_| E::from("parse_error"))?;
         if !matches!(parsed.scheme(), "http" | "https")
@@ -626,6 +685,12 @@ fn settings(cx: &Context) -> R<Value> {
             &json!([{"value":"traditional","label":"繁体"},{"value":"simplified","label":"简体"}]),
             "traditional"
         ),
+        choice(
+            "image_width",
+            "阅读画质",
+            &json!([{"value":"1500","label":"高清（1500 宽）"},{"value":"1200","label":"均衡（1200 宽）"},{"value":"800","label":"省流（800 宽）"}]),
+            "1500"
+        ),
         json!({"id":"user_agent","name":"User-Agent","kind":"text","default":DEFAULT_UA,
             "validation":{"kind":"non_blank","message":"User-Agent 不能为空。"}}),
         choice("latest_ranking", "最新模式", &o["LATEST_MODE_OPTIONS"], ""),
@@ -667,6 +732,7 @@ pub fn dispatch(op: &str, r: &[u8], v: &Value) -> R<Value> {
         op == "get_settings" && protocol::feature(r, b"source_settings_context_v1"),
         protocol::feature(r, b"source_http_copymanga_api_v1") || protocol::feature(r, b"source_http_profiles_v1"),
         protocol::feature(r, b"source_public_cover_client_headers_v1"),
+        protocol::feature(r, b"source_http_batch_v1"),
     )?;
     match op {
         "get_listings" => Ok(listings()),

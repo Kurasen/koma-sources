@@ -116,7 +116,7 @@ pub(super) fn get(r: &[u8], v: &Value) -> R<Value> {
 
     let api_transport = protocol::feature(r, b"source_http_copymanga_api_v1")
         || protocol::feature(r, b"source_http_profiles_v1");
-    let cx = Context::new(v, false, api_transport, false)?;
+    let cx = Context::new(v, false, api_transport, false, false)?;
     if host::check_cancel() {
         return Err("cancelled".into());
     }

@@ -162,12 +162,19 @@ struct Context {
     api: &'static str,
     api_transport: bool,
     public_cover_headers: bool,
+    batch: bool,
     web: &'static str,
     ua: String,
     simplifier: Option<simplify::Simplifier>,
 }
 impl Context {
-    fn new(v: &Value, metadata: bool, api_transport: bool, public_cover_headers: bool) -> R<Self> {
+    fn new(
+        v: &Value,
+        metadata: bool,
+        api_transport: bool,
+        public_cover_headers: bool,
+        batch: bool,
+    ) -> R<Self> {
         let values = if metadata {
             v["args"]
                 .get("settingValues")
@@ -192,6 +199,7 @@ impl Context {
             api,
             api_transport,
             public_cover_headers,
+            batch: api_transport && batch,
             web,
             ua: ua.to_string(),
             simplifier: if simplified {
@@ -210,9 +218,6 @@ impl Context {
             .map(|c| c.convert(s))
             .unwrap_or_else(|| s.to_string())
     }
-    fn http(&self, url: &str, is_api: bool) -> R<(u16, Vec<u8>)> {
-        self.http_as(url, self.web, is_api)
-    }
     fn http_as(&self, url: &str, web: &str, is_api: bool) -> R<(u16, Vec<u8>)> {
         if is_api && !self.api_transport {
             return Err("unsupported".into());
@@ -226,7 +231,13 @@ impl Context {
             headers["Webp"] = json!("1");
             headers["platform"] = json!("1");
         }
-        let b=serde_json::to_vec(&json!({"version":1,"url":url,"method":"GET","headers":headers,"responseKind":"bodyText"})).map_err(|_|E::from("request_too_large"))?;
+        let mut req = json!({"version":1,"url":url,"method":"GET","headers":headers,"responseKind":"bodyText"});
+        // The website listing is only a fallback path; bound each mirror
+        // attempt so an unreachable host does not stall the whole call.
+        if !is_api {
+            req["timeoutMs"] = json!(12000);
+        }
+        let b = serde_json::to_vec(&req).map_err(|_| E::from("request_too_large"))?;
         let n = host::http_request(&b, http_out()).map_err(|_| E::from("network_error"))?;
         let status = protocol::direct(&http_out()[..n], b"status")
             .map_err(|_| E::from("network_error"))?
@@ -239,13 +250,13 @@ impl Context {
         let n = protocol::body(&http_out()[..n], body_buf()).map_err(E::from)?;
         Ok((status, body_buf()[..n].to_vec()))
     }
-    fn api(&self, path: &str, pairs: &[(&str, String)]) -> R<ApiData> {
+    fn api_url(&self, path: &str, pairs: &[(&str, String)]) -> String {
         let query = pairs
             .iter()
             .map(|(k, v)| format!("{}={}", encoded(k), encoded(v)))
             .collect::<Vec<_>>()
             .join("&");
-        let url = format!(
+        format!(
             "{}/api/v3/{}{}",
             self.api,
             path,
@@ -254,35 +265,105 @@ impl Context {
             } else {
                 format!("?{}", query)
             }
-        );
-        let (status, b) = self.http(&url, true)?;
-        let payload: Value = serde_json::from_slice(&b).map_err(|_| E::from("parse_error"))?;
-        if payload["code"] == 210 {
+        )
+    }
+    fn api_request(&self, path: &str, pairs: &[(&str, String)]) -> Value {
+        let headers = json!({"User-Agent":self.ua,"Referer":format!("{}/",self.web),"Accept":"application/json","Cache-Control":"no-cache","Version":"2025.11.21","Webp":"1","platform":"1"});
+        json!({"version":1,"url":self.api_url(path, pairs),"method":"GET","headers":headers,"responseKind":"bodyText"})
+    }
+    fn api(&self, path: &str, pairs: &[(&str, String)]) -> R<ApiData> {
+        if !self.api_transport {
+            return Err("unsupported".into());
+        }
+        if host::check_cancel() {
+            return Err("cancelled".into());
+        }
+        let b = serde_json::to_vec(&self.api_request(path, pairs))
+            .map_err(|_| E::from("request_too_large"))?;
+        let n = host::http_request(&b, http_out()).map_err(|_| E::from("network_error"))?;
+        let status = protocol::direct(&http_out()[..n], b"status")
+            .map_err(|_| E::from("network_error"))?
+            .and_then(|s| core::str::from_utf8(s).ok())
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status == 210 {
             return Err("forbidden".into());
         }
-        if status != 200 {
-            return Err("http_error".into());
-        }
-        if payload["code"] != 200 {
-            return Err("server_error".into());
-        }
-        let data = protocol::direct(&b, b"results")
-            .map_err(|_| E::from("parse_error"))?
-            .ok_or_else(|| E::from("parse_error"))?;
-        if data == b"null" {
-            return Err("parse_error".into());
-        }
-        let json: Value = serde_json::from_slice(data).map_err(|_| E::from("parse_error"))?;
-        let groups = match protocol::direct(data, b"groups").map_err(|_| E::from("parse_error"))? {
-            Some(raw) if raw != b"null" => Some(
-                serde_json::from_slice::<GroupOrder>(raw)
-                    .map_err(|_| E::from("parse_error"))?
-                    .0,
-            ),
-            _ => None,
-        };
-        Ok(ApiData { json, groups })
+        let n = protocol::body(&http_out()[..n], body_buf()).map_err(E::from)?;
+        parse_api_body(status, &body_buf()[..n])
     }
+    // source_http_batch_v1: up to five independent GETs in one host call.
+    // The host runs them in parallel; older hosts keep the sequential path.
+    fn api_batch(&self, reqs: &[(&str, &[(&str, String)])]) -> R<Vec<ApiData>> {
+        if !self.batch {
+            return Err("unsupported".into());
+        }
+        if reqs.is_empty() || reqs.len() > 5 {
+            return Err("invalid_request".into());
+        }
+        if host::check_cancel() {
+            return Err("cancelled".into());
+        }
+        let requests: Vec<Value> = reqs
+            .iter()
+            .map(|(path, pairs)| self.api_request(path, pairs))
+            .collect();
+        let b = serde_json::to_vec(&json!({"version":1,"requests":requests}))
+            .map_err(|_| E::from("request_too_large"))?;
+        let n = host::http_request(&b, http_out()).map_err(|_| E::from("network_error"))?;
+        let envelope: Value =
+            serde_json::from_slice(&http_out()[..n]).map_err(|_| E::from("network_error"))?;
+        if envelope["ok"] != true {
+            return Err("network_error".into());
+        }
+        let responses = envelope["responses"]
+            .as_array()
+            .ok_or_else(|| E::from("network_error"))?;
+        if responses.len() != reqs.len() {
+            return Err("network_error".into());
+        }
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in responses {
+            if r["ok"] != true {
+                return Err("network_error".into());
+            }
+            let status = r["status"].as_u64().unwrap_or(0) as u16;
+            if status == 210 {
+                return Err("forbidden".into());
+            }
+            let body = r["bodyText"].as_str().ok_or_else(|| E::from("network_error"))?;
+            out.push(parse_api_body(status, body.as_bytes())?);
+        }
+        Ok(out)
+    }
+}
+fn parse_api_body(status: u16, b: &[u8]) -> R<ApiData> {
+    let payload: Value = serde_json::from_slice(b).map_err(|_| E::from("parse_error"))?;
+    if payload["code"] == 210 {
+        return Err("forbidden".into());
+    }
+    if status != 200 {
+        return Err("http_error".into());
+    }
+    if payload["code"] != 200 {
+        return Err("server_error".into());
+    }
+    let data = protocol::direct(b, b"results")
+        .map_err(|_| E::from("parse_error"))?
+        .ok_or_else(|| E::from("parse_error"))?;
+    if data == b"null" {
+        return Err("parse_error".into());
+    }
+    let json: Value = serde_json::from_slice(data).map_err(|_| E::from("parse_error"))?;
+    let groups = match protocol::direct(data, b"groups").map_err(|_| E::from("parse_error"))? {
+        Some(raw) if raw != b"null" => Some(
+            serde_json::from_slice::<GroupOrder>(raw)
+                .map_err(|_| E::from("parse_error"))?
+                .0,
+        ),
+        _ => None,
+    };
+    Ok(ApiData { json, groups })
 }
 fn manga_id(v: &Value) -> R<String> {
     path_id(

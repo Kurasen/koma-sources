@@ -25,6 +25,7 @@ FEATURES = [
     "source_public_cover_client_headers_v1",
     "source_manga_list_info_v1",
     "source_comments_v1",
+    "source_http_batch_v1",
 ]
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
@@ -69,6 +70,8 @@ def main() -> int:
 
     settings = call(wasm, "get_settings", {})["settings"]
     check("get_settings", any(s["id"] == "domain" for s in settings), f"{len(settings)} settings")
+    check("image_width setting", any(s["id"] == "image_width" and s["default"] == "1500" for s in settings),
+          "阅读画质 1500/1200/800")
 
     filters = call(wasm, "get_filters", {})
     check("get_filters", isinstance(filters.get("filters"), list), json.dumps(filters, ensure_ascii=False)[:120])
@@ -94,6 +97,10 @@ def main() -> int:
 
     pages = call(wasm, "get_pages", {"mangaId": items[0]["id"], "chapterId": chapter_id})["pages"]
     check("get_pages", len(pages) > 0, f"{len(pages)} pages, first url: {pages[0]['image']['url'][:100]}")
+    pages_low = call(wasm, "get_pages", {"mangaId": items[0]["id"], "chapterId": chapter_id},
+                     {"image_width": "800"})["pages"]
+    check("get_pages 省流 800", "c800x." in pages_low[0]["image"]["url"] or "800x." in pages_low[0]["image"]["url"],
+          pages_low[0]["image"]["url"][-40:])
 
     image = call(wasm, "get_image_request", {"pageId": pages[0]["id"], "mangaId": items[0]["id"],
                                              "chapterId": chapter_id, "url": pages[0]["image"]["url"]})
