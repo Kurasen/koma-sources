@@ -55,5 +55,6 @@ Native 1 MiB 上限。最低 App 为 Koma 1.4.1。
 
 ## 版本
 
+- 0.1.1：修复最新栏目地区/状态/题材筛选失败；题材与已完结改走 JSON API，网页列表失败时自动尝试其余镜像。
 - 0.1.0：本仓库首个发布版本，功能与上游 `copymanga` 0.1.18 一致；源 ID 为
   `com.kurasen.copymanga.koma`。

@@ -45,7 +45,7 @@ https://gh-proxy.org/https://github.com/Kurasen/koma-sources/releases/latest/dow
   - 线路：`api.mangacopy.com`（默认）、`api.copy3000.com`、`api.copy4000.com`；
   - 繁简设置：繁体（默认）/ 简体，仅影响书目文字显示；
   - User-Agent：默认 Firefox 114，可自行修改；
-  - 最新栏目：模式（最新 / 榜单）、榜单频道、排序、地区、状态、题材。
+  - 最新栏目：模式（最新 / 榜单）、榜单频道、排序、地区、状态、题材。题材与「已完结」走 JSON API，韩漫 / 美漫 / 短篇走网页列表并在失败时自动尝试其他镜像线路。
 
 ## 仓库结构
 

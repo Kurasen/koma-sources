@@ -87,6 +87,18 @@ fn browse(
             theme = "";
         }
     }
+    // Website behaviour (verified against www.mangacopy.com/comics and the
+    // copy3000/copy4000 mirrors): region=0 (日漫) and status=0 (連載中) return
+    // the same unfiltered list as omitting the parameter, so treat them as
+    // empty and use the JSON API. status=1 (已完結) is served by the API through
+    // top=finish, and theme is supported by the API (comics?theme=...). Only
+    // region=1/2 and status=2 still require the website listing.
+    if region == "0" {
+        region.clear();
+    }
+    if status == "0" {
+        status.clear();
+    }
     let ordering = if latest {
         if let Some(ui) = values["latest_sort_ui"].as_str() {
             match ui {
@@ -126,7 +138,7 @@ fn browse(
     } else {
         None
     };
-    let html = top.is_none() && (!region.is_empty() || !status.is_empty() || !theme.is_empty());
+    let html = top.is_none() && (!region.is_empty() || status == "2");
     let mut pairs = alloc::vec![
         ("ordering", ordering.to_string()),
         ("_update", "true".to_string()),
@@ -155,7 +167,32 @@ fn html_page(cx: &Context, pairs: &[(&str, String)]) -> R<ApiData> {
         .map(|(k, v)| format!("{}={}", encoded(k), encoded(v)))
         .collect::<Vec<_>>()
         .join("&");
-    let (_, b) = cx.http(&format!("{}/comics?{}", cx.web, query), false)?;
+    // Region/status filters are only served by the website listing. Try the
+    // configured web host first, then the remaining mirrors, so one blocked,
+    // challenged or unreachable host does not fail the whole browse request.
+    let mut hosts = alloc::vec![cx.web];
+    for (_, web) in DOMAINS.iter() {
+        if *web != cx.web {
+            hosts.push(*web);
+        }
+    }
+    let offset = pairs
+        .iter()
+        .find(|(k, _)| *k == "offset")
+        .and_then(|(_, v)| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    for host in hosts {
+        if let Ok(data) = html_page_from(cx, host, &query, offset) {
+            return Ok(data);
+        }
+    }
+    Err("filter_unavailable".into())
+}
+fn html_page_from(cx: &Context, host: &str, query: &str, offset: u32) -> R<ApiData> {
+    let (status, b) = cx.http_as(&format!("{}/comics?{}", host, query), host, false)?;
+    if status != 200 {
+        return Err("http_error".into());
+    }
     let d = Node::parse(&b)?;
     let box_ = d.required(".exemptComicList .exemptComic-box")?;
     let total = box_
@@ -197,7 +234,7 @@ fn html_page(cx: &Context, pairs: &[(&str, String)]) -> R<ApiData> {
         rows.push(row)
     }
     Ok(ApiData {
-        json: json!({"list":rows,"total":total,"offset":pairs.iter().find(|(k,_)|*k=="offset").and_then(|(_,v)|v.parse::<u32>().ok()).unwrap_or(0)}),
+        json: json!({"list":rows,"total":total,"offset":offset}),
         groups: None,
     })
 }

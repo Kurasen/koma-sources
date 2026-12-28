@@ -64,6 +64,7 @@ impl From<&'static str> for E {
                 "network_error" => "网络传输未完成，请稍后重试。",
                 "not_found" => "拷贝未提供此内容，请打开原网页确认。",
                 "rate_limit" => "请求过于频繁，请稍后重试。",
+                "filter_unavailable" => "筛选列表暂时无法获取，请切换线路或改用其他筛选后重试。",
                 "unsupported" => "当前系统或应用不支持拷贝漫画的 API 请求方式。请更新后重试。",
                 _ => "拷贝返回异常，请稍后重试或打开原网页确认。",
             }
@@ -210,13 +211,16 @@ impl Context {
             .unwrap_or_else(|| s.to_string())
     }
     fn http(&self, url: &str, is_api: bool) -> R<(u16, Vec<u8>)> {
+        self.http_as(url, self.web, is_api)
+    }
+    fn http_as(&self, url: &str, web: &str, is_api: bool) -> R<(u16, Vec<u8>)> {
         if is_api && !self.api_transport {
             return Err("unsupported".into());
         }
         if host::check_cancel() {
             return Err("cancelled".into());
         }
-        let mut headers = json!({"User-Agent":self.ua,"Referer":format!("{}/",self.web),"Accept":if is_api{"application/json"}else{"text/html"},"Cache-Control":"no-cache"});
+        let mut headers = json!({"User-Agent":self.ua,"Referer":format!("{}/",web),"Accept":if is_api{"application/json"}else{"text/html"},"Cache-Control":"no-cache"});
         if is_api {
             headers["Version"] = json!("2025.11.21");
             headers["Webp"] = json!("1");

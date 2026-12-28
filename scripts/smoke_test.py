@@ -110,6 +110,28 @@ def main() -> int:
         check(f"get_manga_list {listing}", len(result["items"]) > 0,
               f"{len(result['items'])} items, first: {result['items'][0]['title']}")
 
+    # Latest-listing filter matrix: theme/status=1 must use the JSON API,
+    # region=1/2 and status=2 use the website listing (with mirror fallback).
+    latest_args = {"listingId": "latest", "page": {"cursor": None, "limit": 21}, "filters": {}}
+    filter_cases = [
+        ({"latest_theme": "aiqing"}, "题材（API）"),
+        ({"latest_status": "1"}, "已完结（API top=finish）"),
+        ({"latest_status": "2"}, "短篇（网页列表）"),
+        ({"latest_region": "1"}, "韩漫（网页列表）"),
+        ({"latest_region": "2"}, "美漫（网页列表）"),
+        ({"latest_region": "0"}, "日漫（等同全部）"),
+        ({"latest_status": "0"}, "连载中（等同全部）"),
+        ({"latest_theme": "aiqing", "latest_status": "1"}, "题材+已完结（API）"),
+        ({"latest_theme": "aiqing", "latest_region": "1"}, "题材+韩漫（网页列表）"),
+        ({"latest_status": "2", "latest_sort_ui": "popular_descending"}, "短篇+热门排序（网页列表）"),
+    ]
+    for settings, label in filter_cases:
+        result = call(wasm, "get_manga_list", latest_args, settings)
+        check(f"latest filter {label}", len(result["items"]) > 0 and result["page"].get("hasMore") is True,
+              f"{len(result['items'])} items, first: {result['items'][0]['title']}")
+    result = call(wasm, "get_manga_list", {**latest_args, "page": {"cursor": "2", "limit": 21}}, {"latest_theme": "aiqing"})
+    check("latest filter 题材 page 2", len(result["items"]) > 0, f"first: {result['items'][0]['title']}")
+
     comments = call(wasm, "get_comments", {"mangaId": items[0]["id"], "scope": "manga"})
     check("get_comments", isinstance(comments.get("items"), list), f"{len(comments.get('items', []))} comments")
 
