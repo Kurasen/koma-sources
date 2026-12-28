@@ -1,0 +1,103 @@
+{
+  "identity": {
+    "mihon": {
+      "sourceIds": [
+        "6696312508930833206"
+      ],
+      "work": {
+        "pathPrefix": "/comic/",
+        "idPrefix": "copymanga:"
+      },
+      "chapter": {
+        "pathPrefix": "",
+        "idPrefix": "",
+        "pathIdSegment": -1,
+        "targetIdSegment": 2
+      },
+      "samePageOrder": true
+    }
+  },
+  "homepage": "https://www.mangacopy.com",
+  "chapterOrder": "newest_first",
+  "websitePolicy": {
+    "homepageChoices": {
+      "setting": "domain",
+      "options": [
+        {
+          "value": "https://api.mangacopy.com",
+          "url": "https://www.mangacopy.com"
+        },
+        {
+          "value": "https://api.copy3000.com",
+          "url": "https://www.copy3000.com"
+        },
+        {
+          "value": "https://api.copy4000.com",
+          "url": "https://www.copy4000.com"
+        }
+      ]
+    },
+    "httpProfiles": [
+      {
+        "origin": "https://api.mangacopy.com",
+        "profile": "fresh_http11",
+        "pathPrefix": "/api/v3/"
+      },
+      {
+        "origin": "https://api.copy3000.com",
+        "profile": "fresh_http11",
+        "pathPrefix": "/api/v3/"
+      },
+      {
+        "origin": "https://api.copy4000.com",
+        "profile": "fresh_http11",
+        "pathPrefix": "/api/v3/"
+      }
+    ]
+  },
+  "wasmBuild": {
+    "optimizeForSize": true,
+    "maxBytes": 1048576
+  },
+  "localization": {
+    "version": 1,
+    "defaultLocale": "zh-Hant",
+    "messages": {
+      "source.description": {
+        "zh-Hans": "高人气繁体中文漫画书库（支持简繁书目显示切换、多镜像线路与原站评论），主力更新《海贼王》《咒术回战》等日漫汉化及单行本分卷与番外，并收国产连载。",
+        "zh-Hant": "高人氣繁體中文漫畫書庫（支援簡繁書目顯示切換、多鏡像線路與原站評論），主力更新《航海王》《咒術迴戰》等日漫漢化及單行本分卷與番外，並收國產連載。",
+        "en": "Popular Traditional Chinese manga hub (with SC/TC display toggle, mirrors, and comments) pairing Japanese manga like One Piece and Jujutsu Kaisen with volume/extra tabs and Chinese serials.",
+        "ja": "簡繁表示切替・複数ミラー・コメント対応の人気繁体字中国語書庫。『ONE PIECE』『呪術廻戦』などの日漫翻訳を中心に連載・単行本・番外を分け、中国連載も収録。",
+        "ko": "간번체 전환·다중 미러·댓글을 지원하는 대형 번체 중국어 만화 서고로, 《원피스》《주술회전》 등 일본 만화 연재분·단행본·번외편과 중국 연재작을 함께 수록한다."
+      }
+    }
+  },
+  "comments": {
+    "version": 1,
+    "scopes": [
+      "manga",
+      "chapter"
+    ]
+  },
+  "version": "0.1.0",
+  "localizedDescriptions": {
+    "zh-Hans": "高人气繁体中文漫画书库（支持简繁书目显示切换、多镜像线路与原站评论），主力更新《海贼王》《咒术回战》等日漫汉化及单行本分卷与番外，并收国产连载。",
+    "zh-Hant": "高人氣繁體中文漫畫書庫（支援簡繁書目顯示切換、多鏡像線路與原站評論），主力更新《航海王》《咒術迴戰》等日漫漢化及單行本分卷與番外，並收國產連載。",
+    "en": "Popular Traditional Chinese manga hub (with SC/TC display toggle, mirrors, and comments) pairing Japanese manga like One Piece and Jujutsu Kaisen with volume/extra tabs and Chinese serials.",
+    "ja": "簡繁表示切替・複数ミラー・コメント対応の人気繁体字中国語書庫。『ONE PIECE』『呪術廻戦』などの日漫翻訳を中心に連載・単行本・番外を分け、中国連載も収録。",
+    "ko": "간번체 전환·다중 미러·댓글을 지원하는 대형 번체 중국어 만화 서고로, 《원피스》《주술회전》 등 일본 만화 연재분·단행본·번외편과 중국 연재작을 함께 수록한다."
+  },
+  "presentation": {
+    "version": 1,
+    "defaultLocale": "zh-Hant",
+    "texts": {
+      "description": {
+        "zh-Hans": "高人气繁体中文漫画书库（支持简繁书目显示切换、多镜像线路与原站评论），主力更新《海贼王》《咒术回战》等日漫汉化及单行本分卷与番外，并收国产连载。",
+        "zh-Hant": "高人氣繁體中文漫畫書庫（支援簡繁書目顯示切換、多鏡像線路與原站評論），主力更新《航海王》《咒術迴戰》等日漫漢化及單行本分卷與番外，並收國產連載。",
+        "en": "Popular Traditional Chinese manga hub (with SC/TC display toggle, mirrors, and comments) pairing Japanese manga like One Piece and Jujutsu Kaisen with volume/extra tabs and Chinese serials.",
+        "ja": "簡繁表示切替・複数ミラー・コメント対応の人気繁体字中国語書庫。『ONE PIECE』『呪術廻戦』などの日漫翻訳を中心に連載・単行本・番外を分け、中国連載も収録。",
+        "ko": "간번체 전환·다중 미러·댓글을 지원하는 대형 번체 중국어 만화 서고로, 《원피스》《주술회전》 등 일본 만화 연재분·단행본·번외편과 중국 연재작을 함께 수록한다."
+      }
+    }
+  }
+}

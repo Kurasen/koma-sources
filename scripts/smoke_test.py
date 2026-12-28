@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Live smoke test for a built source package.
+
+Runs the compiled WASM through the local koma-source-dev runner against the
+real site: listings, settings, search, pagination, detail, chapters, pages and
+image resolution. Usage:
+
+    python scripts/smoke_test.py [--wasm path/to/source.wasm] [--query 海贼王]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNNER = ROOT / "target" / "release" / ("koma-source-dev.exe" if sys.platform == "win32" else "koma-source-dev")
+DEFAULT_WASM = ROOT / "target" / "wasm32-unknown-unknown" / "release" / "koma_copymanga_source.wasm"
+SOURCE_ID = "com.kurasen.copymanga.koma"
+FEATURES = [
+    "source_http_copymanga_api_v1",
+    "source_public_cover_client_headers_v1",
+    "source_manga_list_info_v1",
+    "source_comments_v1",
+]
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+
+
+def call(wasm: Path, op: str, args: dict, settings: dict | None = None) -> dict:
+    request = {
+        "type": "request", "version": 1, "sourceId": SOURCE_ID, "operation": op,
+        "args": args, "settings": settings or {}, "hostFeatures": FEATURES,
+    }
+    proc = subprocess.run([str(RUNNER), "run", "--op", op, "--request", json.dumps(request, ensure_ascii=False),
+                           str(wasm)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise SystemExit(f"{op}: runner exited {proc.returncode}\n{proc.stderr[-800:]}")
+    payload = json.loads(proc.stdout)
+    if not payload.get("ok"):
+        raise SystemExit(f"{op}: {json.dumps(payload, ensure_ascii=False)[:600]}")
+    return payload["data"]
+
+
+def check(label: str, condition: bool, detail: str = "") -> None:
+    print(f"{'PASS' if condition else 'FAIL'}  {label}{(' — ' + detail) if detail else ''}")
+    if not condition:
+        raise SystemExit(1)
+
+
+def fetch_head(url: str, headers: dict) -> tuple[int, str]:
+    request = urllib.request.Request(url, method="GET", headers={**headers, "User-Agent": UA})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return response.status, response.headers.get("Content-Type", "")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--wasm", type=Path, default=DEFAULT_WASM)
+    parser.add_argument("--query", default="王")
+    args = parser.parse_args()
+    wasm = args.wasm
+
+    listings = call(wasm, "get_listings", {})["listings"]
+    check("get_listings", len(listings) >= 2, f"{len(listings)} listings: {[l['id'] for l in listings]}")
+
+    settings = call(wasm, "get_settings", {})["settings"]
+    check("get_settings", any(s["id"] == "domain" for s in settings), f"{len(settings)} settings")
+
+    filters = call(wasm, "get_filters", {})
+    check("get_filters", isinstance(filters.get("filters"), list), json.dumps(filters, ensure_ascii=False)[:120])
+
+    search = call(wasm, "search", {"query": args.query, "page": {"cursor": None, "limit": 21}, "filters": {}})
+    items = search["items"]
+    check("search", len(items) > 0, f"{len(items)} items, first: {items[0]['title']} / {items[0]['id']}")
+    page = search["page"]
+    check("search page cursor", page.get("hasMore") is True and page.get("nextCursor") == "2", json.dumps(page))
+    search2 = call(wasm, "search", {"query": args.query, "page": {"cursor": page["nextCursor"], "limit": 21}, "filters": {}})
+    check("search page 2", len(search2["items"]) > 0 and search2["items"][0]["id"] != items[0]["id"],
+          f"first: {search2['items'][0]['title']}")
+
+    slug = items[0]["id"].split(":", 1)[1]
+    manga = call(wasm, "get_manga", {"mangaId": items[0]["id"]})["manga"]
+    check("get_manga", manga["id"] == items[0]["id"] and bool(manga["title"]),
+          f"{manga['title']} / status={manga.get('status')} / tags={manga.get('tags')}")
+
+    chapters = call(wasm, "get_chapters", {"mangaId": items[0]["id"], "page": {"cursor": None, "limit": 100}})
+    chapter_list = chapters.get("chapters") or chapters.get("items") or []
+    check("get_chapters", len(chapter_list) > 0, f"{len(chapter_list)} chapters, first: {chapter_list[0].get('title')}")
+    chapter_id = chapter_list[0]["id"]
+
+    pages = call(wasm, "get_pages", {"mangaId": items[0]["id"], "chapterId": chapter_id})["pages"]
+    check("get_pages", len(pages) > 0, f"{len(pages)} pages, first url: {pages[0]['image']['url'][:100]}")
+
+    image = call(wasm, "get_image_request", {"pageId": pages[0]["id"], "mangaId": items[0]["id"],
+                                             "chapterId": chapter_id, "url": pages[0]["image"]["url"]})
+    status, content_type = fetch_head(image["url"], image.get("headers", {}))
+    check("get_image_request", status == 200 and "image" in content_type,
+          f"status={status} type={content_type} headers={list(image.get('headers', {}))}")
+
+    cover = call(wasm, "get_image_request", {"pageId": items[0]["id"], "url": manga["cover"]["url"]})
+    status, content_type = fetch_head(cover["url"], cover.get("headers", {}))
+    check("cover fetch", status == 200 and "image" in content_type, f"status={status} type={content_type}")
+
+    for listing in ("latest", "popular", "rank:day", "region:0", "status:1"):
+        result = call(wasm, "get_manga_list", {"listingId": listing, "page": {"cursor": None, "limit": 21}, "filters": {}})
+        check(f"get_manga_list {listing}", len(result["items"]) > 0,
+              f"{len(result['items'])} items, first: {result['items'][0]['title']}")
+
+    comments = call(wasm, "get_comments", {"mangaId": items[0]["id"], "scope": "manga"})
+    check("get_comments", isinstance(comments.get("items"), list), f"{len(comments.get('items', []))} comments")
+
+    print("\nAll smoke checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

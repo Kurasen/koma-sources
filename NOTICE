@@ -1,0 +1,12 @@
+Kurasen 书源库
+Copyright 2026 Kurasen
+
+copymanga（拷贝漫画）书源基于 erosTeam/koma-sources 的 copymanga 书源
+（Apache License 2.0，https://github.com/erosTeam/koma-sources/tree/master/sources/copymanga）
+改编并重新发布，上游实现参考了 coffee522/extensions-copymanga
+（Apache-2.0，commit 655896cce1dd8a235c10d4c9d4b370d7f265c651）。
+
+简体转换资源来自 com.luhuiguo:chinese-utils:1.0（Copyright Lu, Huiguo,
+Apache License 2.0，官方 Maven POM 许可声明），原始 simp.txt / simplified.txt 未修改。
+
+完整的 Apache-2.0 许可证见仓库根目录 LICENSE。

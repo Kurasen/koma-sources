@@ -1,0 +1,10 @@
+{
+  "sources": [
+    {
+      "name": "copymanga",
+      "dir": "copymanga",
+      "nsfw": true,
+      "minAppVersion": "1.4.1"
+    }
+  ]
+}

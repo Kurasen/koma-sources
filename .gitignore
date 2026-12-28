@@ -1,0 +1,8 @@
+dist/
+target/
+__pycache__/
+*.pyc
+.hermes-artifacts/
+
+search_out.json
+search_err.txt
