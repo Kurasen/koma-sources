@@ -159,7 +159,9 @@ impl core::ops::Deref for ApiData {
     }
 }
 struct Context {
-    api: &'static str,
+    // Selected API host first, followed by the other mirror hosts used when the
+    // selected line fails at the transport or provider-rejection level.
+    api_bases: Vec<(&'static str, &'static str)>,
     api_transport: bool,
     public_cover_headers: bool,
     batch: bool,
@@ -189,6 +191,13 @@ impl Context {
             .find(|(a, _)| *a == selected)
             .copied()
             .unwrap_or(DOMAINS[0]);
+        let mut api_bases = Vec::with_capacity(DOMAINS.len());
+        api_bases.push((api, web));
+        for &(other_api, other_web) in DOMAINS.iter() {
+            if other_api != api {
+                api_bases.push((other_api, other_web));
+            }
+        }
         let ua = setting(values, "user_agent", DEFAULT_UA)?.trim();
         let ua = if ua.is_empty() { DEFAULT_UA } else { ua };
         if ua.chars().any(char::is_control) {
@@ -196,7 +205,7 @@ impl Context {
         }
         let simplified = setting(values, "display_language", "traditional")? == "simplified";
         Ok(Self {
-            api,
+            api_bases,
             api_transport,
             public_cover_headers,
             batch: api_transport && batch,
@@ -250,7 +259,7 @@ impl Context {
         let n = protocol::body(&http_out()[..n], body_buf()).map_err(E::from)?;
         Ok((status, body_buf()[..n].to_vec()))
     }
-    fn api_url(&self, path: &str, pairs: &[(&str, String)]) -> String {
+    fn api_url(api: &str, path: &str, pairs: &[(&str, String)]) -> String {
         let query = pairs
             .iter()
             .map(|(k, v)| format!("{}={}", encoded(k), encoded(v)))
@@ -258,7 +267,7 @@ impl Context {
             .join("&");
         format!(
             "{}/api/v3/{}{}",
-            self.api,
+            api,
             path,
             if query.is_empty() {
                 String::new()
@@ -267,18 +276,16 @@ impl Context {
             }
         )
     }
-    fn api_request(&self, path: &str, pairs: &[(&str, String)]) -> Value {
-        let headers = json!({"User-Agent":self.ua,"Referer":format!("{}/",self.web),"Accept":"application/json","Cache-Control":"no-cache","Version":"2025.11.21","Webp":"1","platform":"1"});
-        json!({"version":1,"url":self.api_url(path, pairs),"method":"GET","headers":headers,"responseKind":"bodyText"})
+    fn api_request(&self, api: &str, web: &str, path: &str, pairs: &[(&str, String)]) -> Value {
+        let headers = json!({"User-Agent":self.ua,"Referer":format!("{}/",web),"Accept":"application/json","Cache-Control":"no-cache","Version":"2025.11.21","Webp":"1","platform":"1"});
+        json!({"version":1,"url":Self::api_url(api, path, pairs),"method":"GET","headers":headers,"responseKind":"bodyText"})
     }
-    fn api(&self, path: &str, pairs: &[(&str, String)]) -> R<ApiData> {
-        if !self.api_transport {
-            return Err("unsupported".into());
-        }
+    // One API GET against one declared API host.
+    fn api_once(&self, api: &str, web: &str, path: &str, pairs: &[(&str, String)]) -> R<ApiData> {
         if host::check_cancel() {
             return Err("cancelled".into());
         }
-        let b = serde_json::to_vec(&self.api_request(path, pairs))
+        let b = serde_json::to_vec(&self.api_request(api, web, path, pairs))
             .map_err(|_| E::from("request_too_large"))?;
         let n = host::http_request(&b, http_out()).map_err(|_| E::from("network_error"))?;
         let status = protocol::direct(&http_out()[..n], b"status")
@@ -292,8 +299,88 @@ impl Context {
         let n = protocol::body(&http_out()[..n], body_buf()).map_err(E::from)?;
         parse_api_body(status, &body_buf()[..n])
     }
+    fn api_retryable(e: &E) -> bool {
+        matches!(e.code, "forbidden" | "network_error")
+    }
+    // The selected line is tried first. A transport failure or provider
+    // rejection (HTTP/code 210) falls back to the other mirror hosts so a
+    // transport that a device or network rejects never leaves the source dead.
+    fn api(&self, path: &str, pairs: &[(&str, String)]) -> R<ApiData> {
+        if !self.api_transport {
+            return Err("unsupported".into());
+        }
+        let mut last: Option<E> = None;
+        for &(api, web) in &self.api_bases {
+            match self.api_once(api, web, path, pairs) {
+                Ok(data) => return Ok(data),
+                Err(e) => {
+                    let retry = Self::api_retryable(&e);
+                    last = Some(e);
+                    if !retry {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| E::from("network_error")))
+    }
     // source_http_batch_v1: up to five independent GETs in one host call.
     // The host runs them in parallel; older hosts keep the sequential path.
+    fn batch_once(
+        &self,
+        api: &str,
+        web: &str,
+        reqs: &[(&str, &[(&str, String)])],
+        tolerant: bool,
+    ) -> R<Vec<Option<ApiData>>> {
+        if host::check_cancel() {
+            return Err("cancelled".into());
+        }
+        let requests: Vec<Value> = reqs
+            .iter()
+            .map(|(path, pairs)| self.api_request(api, web, path, pairs))
+            .collect();
+        let b = serde_json::to_vec(&json!({"version":1,"requests":requests}))
+            .map_err(|_| E::from("request_too_large"))?;
+        let n = host::http_request(&b, http_out()).map_err(|_| E::from("network_error"))?;
+        let envelope: Value =
+            serde_json::from_slice(&http_out()[..n]).map_err(|_| E::from("network_error"))?;
+        if envelope["ok"] != true {
+            return Err("network_error".into());
+        }
+        let responses = envelope["responses"]
+            .as_array()
+            .ok_or_else(|| E::from("network_error"))?;
+        if responses.len() != reqs.len() {
+            return Err("network_error".into());
+        }
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in responses {
+            if r["ok"] != true {
+                if tolerant {
+                    out.push(None);
+                    continue;
+                }
+                return Err("network_error".into());
+            }
+            let status = r["status"].as_u64().unwrap_or(0) as u16;
+            if status == 210 {
+                if tolerant {
+                    out.push(None);
+                    continue;
+                }
+                return Err("forbidden".into());
+            }
+            let body = r["bodyText"].as_str();
+            if tolerant {
+                out.push(body.and_then(|body| parse_api_body(status, body.as_bytes()).ok()));
+            } else {
+                let body = body.ok_or_else(|| E::from("network_error"))?;
+                out.push(Some(parse_api_body(status, body.as_bytes())?));
+            }
+        }
+        Ok(out)
+    }
     fn api_batch(&self, reqs: &[(&str, &[(&str, String)])]) -> R<Vec<ApiData>> {
         if !self.batch {
             return Err("unsupported".into());
@@ -301,43 +388,30 @@ impl Context {
         if reqs.is_empty() || reqs.len() > 5 {
             return Err("invalid_request".into());
         }
-        if host::check_cancel() {
-            return Err("cancelled".into());
-        }
-        let requests: Vec<Value> = reqs
-            .iter()
-            .map(|(path, pairs)| self.api_request(path, pairs))
-            .collect();
-        let b = serde_json::to_vec(&json!({"version":1,"requests":requests}))
-            .map_err(|_| E::from("request_too_large"))?;
-        let n = host::http_request(&b, http_out()).map_err(|_| E::from("network_error"))?;
-        let envelope: Value =
-            serde_json::from_slice(&http_out()[..n]).map_err(|_| E::from("network_error"))?;
-        if envelope["ok"] != true {
-            return Err("network_error".into());
-        }
-        let responses = envelope["responses"]
-            .as_array()
-            .ok_or_else(|| E::from("network_error"))?;
-        if responses.len() != reqs.len() {
-            return Err("network_error".into());
-        }
-        let mut out = Vec::with_capacity(reqs.len());
-        for r in responses {
-            if r["ok"] != true {
-                return Err("network_error".into());
+        let mut last: Option<E> = None;
+        for &(api, web) in &self.api_bases {
+            match self.batch_once(api, web, reqs, false) {
+                Ok(values) => {
+                    let mut out = Vec::with_capacity(values.len());
+                    for value in values {
+                        out.push(value.ok_or_else(|| E::from("parse_error"))?);
+                    }
+                    return Ok(out);
+                }
+                Err(e) => {
+                    let retry = Self::api_retryable(&e);
+                    last = Some(e);
+                    if !retry {
+                        break;
+                    }
+                }
             }
-            let status = r["status"].as_u64().unwrap_or(0) as u16;
-            if status == 210 {
-                return Err("forbidden".into());
-            }
-            let body = r["bodyText"].as_str().ok_or_else(|| E::from("network_error"))?;
-            out.push(parse_api_body(status, body.as_bytes())?);
         }
-        Ok(out)
+        Err(last.unwrap_or_else(|| E::from("network_error")))
     }
     // Prefetch variant of api_batch: a failed child becomes None so callers
     // can keep the other responses and fall back to a normal request on demand.
+    // Children that fail on the selected line are retried on the next mirror.
     fn api_batch_tolerant(&self, reqs: &[(&str, &[(&str, String)])]) -> R<Vec<Option<ApiData>>> {
         if !self.batch {
             return Err("unsupported".into());
@@ -345,43 +419,38 @@ impl Context {
         if reqs.is_empty() || reqs.len() > 5 {
             return Err("invalid_request".into());
         }
-        if host::check_cancel() {
-            return Err("cancelled".into());
-        }
-        let requests: Vec<Value> = reqs
-            .iter()
-            .map(|(path, pairs)| self.api_request(path, pairs))
-            .collect();
-        let b = serde_json::to_vec(&json!({"version":1,"requests":requests}))
-            .map_err(|_| E::from("request_too_large"))?;
-        let n = host::http_request(&b, http_out()).map_err(|_| E::from("network_error"))?;
-        let envelope: Value =
-            serde_json::from_slice(&http_out()[..n]).map_err(|_| E::from("network_error"))?;
-        if envelope["ok"] != true {
-            return Err("network_error".into());
-        }
-        let responses = envelope["responses"]
-            .as_array()
-            .ok_or_else(|| E::from("network_error"))?;
-        if responses.len() != reqs.len() {
-            return Err("network_error".into());
-        }
-        let mut out = Vec::with_capacity(reqs.len());
-        for r in responses {
-            if r["ok"] != true {
-                out.push(None);
-                continue;
+        let mut out: Vec<Option<ApiData>> = (0..reqs.len()).map(|_| None).collect();
+        let mut last: Option<E> = None;
+        for &(api, web) in &self.api_bases {
+            let missing: Vec<usize> = out
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| if value.is_none() { Some(index) } else { None })
+                .collect();
+            if missing.is_empty() {
+                break;
             }
-            let status = r["status"].as_u64().unwrap_or(0) as u16;
-            if status == 210 {
-                out.push(None);
-                continue;
+            let sub: Vec<(&str, &[(&str, String)])> =
+                missing.iter().map(|&index| reqs[index]).collect();
+            match self.batch_once(api, web, &sub, true) {
+                Ok(values) => {
+                    for (slot, value) in missing.into_iter().zip(values.into_iter()) {
+                        out[slot] = value;
+                    }
+                }
+                Err(e) => {
+                    let retry = Self::api_retryable(&e);
+                    last = Some(e);
+                    if !retry {
+                        break;
+                    }
+                }
             }
-            out.push(
-                r["bodyText"]
-                    .as_str()
-                    .and_then(|body| parse_api_body(status, body.as_bytes()).ok()),
-            );
+        }
+        if out.iter().all(|value| value.is_none()) {
+            if let Some(e) = last {
+                return Err(e);
+            }
         }
         Ok(out)
     }

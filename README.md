@@ -6,7 +6,7 @@
 
 | 书源 | 站点 | 源 ID | 版本 | 最低 Koma 版本 |
 | --- | --- | --- | --- | --- |
-| 拷贝漫画 | <https://www.mangacopy.com/> | `com.kurasen.copymanga.koma` | 0.1.3 | 1.4.1 |
+| 拷贝漫画 | <https://www.mangacopy.com/> | `com.kurasen.copymanga.koma` | 0.1.4 | 1.4.1 |
 
 ## 添加订阅
 
